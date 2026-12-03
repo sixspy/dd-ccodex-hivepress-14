@@ -453,6 +453,12 @@ class CutBody(BaseModel):
     kg_out: float
 
 
+class ClearBody(BaseModel):
+    cut_code: str
+    drum_id: int
+    ticket_id: int
+
+
 @app.get("/api/cold/placements")
 def api_placements(authorization: str | None = Header(default=None)):
     actor_from(authorization)
@@ -463,6 +469,27 @@ def api_placements(authorization: str | None = Header(default=None)):
 def api_outbound(authorization: str | None = Header(default=None)):
     actor_from(authorization)
     return cold_flow.list_cuts(db())
+
+
+@app.get("/api/cold/reconcile")
+def api_cold_reconcile(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return cold_flow.reconcile(db())
+
+
+@app.post("/api/cold/clear")
+def api_clear_slot(body: ClearBody, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return cold_flow.clear_slot(
+            db(),
+            cut_code=body.cut_code,
+            drum_id=body.drum_id,
+            ticket_id=body.ticket_id,
+            actor=user["login_name"],
+        )
+    except Exception as e:
+        raise map_err(e) from e
 
 
 @app.post("/api/outbound")

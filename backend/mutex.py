@@ -1,11 +1,27 @@
 """写口互斥。"""
 from __future__ import annotations
 
+import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
 from backend import store
+
+
+def _upsert_holder(conn, lock_name: str, actor: str, gen: int, expires: str, token: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO mutex_holders(lock_name, holder, generation, expires_at, token)
+        VALUES (?,?,?,?,?)
+        ON CONFLICT(lock_name) DO UPDATE SET
+          holder=excluded.holder,
+          generation=excluded.generation,
+          expires_at=excluded.expires_at,
+          token=excluded.token
+        """,
+        (lock_name, actor, gen, expires, token),
+    )
 
 
 def acquire(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> dict:
@@ -22,23 +38,68 @@ def acquire(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> dict:
             raise HTTPException(status_code=409, detail="互斥锁被占用")
     gen = (int(held["generation"]) + 1) if held else 1
     expires = (now + timedelta(seconds=ttl_seconds)).isoformat()
-    conn.execute(
-        """
-        INSERT INTO mutex_holders(lock_name, holder, generation, expires_at)
-        VALUES (?,?,?,?)
-        ON CONFLICT(lock_name) DO UPDATE SET
-          holder=excluded.holder,
-          generation=excluded.generation,
-          expires_at=excluded.expires_at
-        """,
-        (lock_name, actor, gen, expires),
-    )
+    token = secrets.token_hex(8)
+    _upsert_holder(conn, lock_name, actor, gen, expires, token)
     conn.execute(
         "INSERT INTO mutex_traces(lock_name, actor, outcome, created_at) VALUES (?,?,?,?)",
         (lock_name, actor, "won", now.isoformat()),
     )
     conn.commit()
-    return {"lock_name": lock_name, "holder": actor, "generation": gen, "expires_at": expires}
+    return {
+        "lock_name": lock_name,
+        "holder": actor,
+        "generation": gen,
+        "expires_at": expires,
+        "token": token,
+    }
+
+
+def claim(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> str:
+    """抢占释位令牌：BEGIN IMMEDIATE 串行化，严格单胜。
+
+    与 acquire 不同，即便请求人同名也不允许叠占：任何未到期持有人都判败，
+    确保并发双请求只有一方能进入清空释位。
+    """
+    now = datetime.now(timezone.utc)
+    expires = (now + timedelta(seconds=ttl_seconds)).isoformat()
+    token = secrets.token_hex(8)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        held = store.fetchone(conn, "SELECT * FROM mutex_holders WHERE lock_name=?", (lock_name,))
+        if held:
+            exp = held.get("expires_at")
+            if exp and datetime.fromisoformat(exp) > now:
+                conn.execute(
+                    "INSERT INTO mutex_traces(lock_name, actor, outcome, created_at) VALUES (?,?,?,?)",
+                    (lock_name, actor, "lost", now.isoformat()),
+                )
+                conn.commit()
+                raise HTTPException(status_code=409, detail="清空释位令牌被占用")
+        gen = (int(held["generation"]) + 1) if held else 1
+        _upsert_holder(conn, lock_name, actor, gen, expires, token)
+        conn.execute(
+            "INSERT INTO mutex_traces(lock_name, actor, outcome, created_at) VALUES (?,?,?,?)",
+            (lock_name, actor, "won", now.isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return token
+
+
+def release_clear_token(conn, lock_name: str, actor: str, token: str) -> dict:
+    """仅持令牌人可释放；令牌不符不误删他人占位。"""
+    held = store.fetchone(conn, "SELECT * FROM mutex_holders WHERE lock_name=?", (lock_name,))
+    if not held:
+        return {"ok": True}
+    if held["holder"] != actor or held.get("token") != token:
+        raise HTTPException(status_code=403, detail="非持令牌人")
+    conn.execute("DELETE FROM mutex_holders WHERE lock_name=? AND holder=? AND token=?",
+                 (lock_name, actor, token))
+    conn.commit()
+    return {"ok": True}
 
 
 def release(conn, lock_name: str, actor: str) -> dict:

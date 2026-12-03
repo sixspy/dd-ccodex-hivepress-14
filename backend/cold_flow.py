@@ -1,23 +1,46 @@
-"""冷位与出库扣余。"""
+"""冷位与出库扣余。
+
+hivepress-14：出库清空须同步释放冷位占用（甲写法）。
+  · 正式出库与正式占用释放同一数据库事务双写，失败同败，不留半清。
+  · 清空判定：扣余后桶内余量为 0 且落「空桶」。
+  · 释位留 released_at + release_token，供对账。
+"""
 from __future__ import annotations
 
+import secrets
 from datetime import datetime, timezone
 
 from backend import store
-from backend.mutex import acquire, release, require_holder
+from backend.mutex import acquire, claim, release, release_clear_token, require_holder
 from backend.policy import PolicyError, assert_formal_ticket
+
+CLEAR_LOCK = "clear:drum:{}"
+
+
+# ---------- 读 ----------
+def _placement_status(p: dict, drum: dict | None) -> str:
+    if p.get("released_at"):
+        return "已释"
+    if drum and float(drum["residual_kg"]) <= 1e-9:
+        return "半清"
+    return "占用"
 
 
 def list_placements(conn) -> list[dict]:
-    return store.fetchall(
+    rows = store.fetchall(
         conn,
         """
-        SELECT p.*, d.drum_code, d.residual_kg
+        SELECT p.*, d.drum_code, d.residual_kg, d.cold_slot, d.status AS drum_status
         FROM cold_placements p
         JOIN drum_units d ON d.id=p.drum_id
         ORDER BY p.id DESC
         """,
     )
+    for r in rows:
+        r["released"] = bool(r.get("released_at"))
+        r["cleared"] = float(r["residual_kg"]) <= 1e-9
+        r["status"] = _placement_status(r, r)
+    return rows
 
 
 def list_cuts(conn) -> list[dict]:
@@ -47,15 +70,8 @@ def get_cut(conn, cut_id: int) -> dict | None:
     )
 
 
-def outbound_cut(
-    conn,
-    *,
-    cut_code: str,
-    drum_id: int,
-    ticket_id: int,
-    kg_out: float,
-    actor: str,
-) -> dict:
+# ---------- 校验 ----------
+def _validate_outbound(conn, *, drum_id: int, ticket_id: int, kg_out: float) -> dict:
     drum = store.fetchone(conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,))
     if not drum:
         raise LookupError("蜜桶不存在")
@@ -76,35 +92,184 @@ def outbound_cut(
         raise PolicyError("扣余公斤须为正")
     if float(kg_out) > float(drum["residual_kg"]) + 1e-9:
         raise PolicyError("扣余超过桶内余量")
+    return drum
 
-    lock_name = f"drum:{drum_id}"
-    acquire(conn, lock_name, actor)
+
+# ---------- 双写核心 ----------
+def _begin(conn) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def _execute_cut(
+    conn,
+    *,
+    cut_code: str,
+    drum_id: int,
+    ticket_id: int,
+    kg_out: float,
+    actor: str,
+) -> dict:
+    """同一事务内：扣桶余量 + 写正式出库行 +（清空时）释冷位；失败整体回滚。"""
+    drum = store.fetchone(conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,))
+    if not drum:
+        raise LookupError("蜜桶不存在")
+
+    now = datetime.now(timezone.utc).isoformat()
+    new_residual = float(drum["residual_kg"]) - float(kg_out)
+    if new_residual < -1e-9:
+        raise PolicyError("扣余超过桶内余量")
+    cleared = 1 if new_residual <= 1e-9 else 0
+    status = "空桶" if cleared else "有蜜"
+
+    _begin(conn)
     try:
-        require_holder(conn, lock_name, actor)
-        now = datetime.now(timezone.utc).isoformat()
-        new_residual = float(drum["residual_kg"]) - float(kg_out)
-        status = "空桶" if new_residual <= 1e-9 else "有蜜"
         conn.execute(
             "UPDATE drum_units SET residual_kg=?, status=?, updated_at=? WHERE id=?",
             (max(0.0, new_residual), status, now, drum_id),
         )
         cur = conn.execute(
-            """INSERT INTO outbound_cuts(cut_code, drum_id, ticket_id, kg_out, created_at, operator)
-               VALUES (?,?,?,?,?,?)""",
-            (cut_code, drum_id, ticket_id, kg_out, now, actor),
+            """INSERT INTO outbound_cuts(
+                 cut_code, drum_id, ticket_id, kg_out, cleared, created_at, operator
+               ) VALUES (?,?,?,?,?,?,?)""",
+            (cut_code, drum_id, ticket_id, kg_out, cleared, now, actor),
         )
         cid = cur.lastrowid
+
+        release_token = ""
+        if cleared:
+            # 正式释位与正式出库同事务：清空即同步掉冷位占用。
+            release_token = secrets.token_hex(8)
+            conn.execute(
+                "UPDATE drum_units SET cold_slot='', updated_at=? WHERE id=?", (now, drum_id)
+            )
+            conn.execute(
+                """UPDATE cold_placements
+                   SET released_at=?, release_token=?
+                   WHERE drum_id=? AND COALESCE(released_at,'')=''""",
+                (now, release_token, drum_id),
+            )
+
         store.write_journal(
             conn,
             actor,
-            "outbound.cut",
+            "outbound.clear" if cleared else "outbound.cut",
             f"cut:{cid}",
-            {"kg_out": kg_out, "residual": new_residual},
+            {
+                "kg_out": kg_out,
+                "residual": max(0.0, new_residual),
+                "cleared": bool(cleared),
+                "release_token": release_token,
+            },
         )
         conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return get_cut(conn, cid)
+
+
+# ---------- 出库入口 ----------
+def outbound_cut(
+    conn,
+    *,
+    cut_code: str,
+    drum_id: int,
+    ticket_id: int,
+    kg_out: float,
+    actor: str,
+) -> dict:
+    """普通出库扣余；若扣尽余量则自动走清空双写（释位同事务）。"""
+    _validate_outbound(conn, drum_id=drum_id, ticket_id=ticket_id, kg_out=kg_out)
+    lock_name = f"drum:{drum_id}"
+    acquire(conn, lock_name, actor)
+    try:
+        require_holder(conn, lock_name, actor)
+        return _execute_cut(
+            conn,
+            cut_code=cut_code,
+            drum_id=drum_id,
+            ticket_id=ticket_id,
+            kg_out=kg_out,
+            actor=actor,
+        )
     finally:
         release(conn, lock_name, actor)
-    return get_cut(conn, cid)
+
+
+def clear_slot(
+    conn,
+    *,
+    cut_code: str,
+    drum_id: int,
+    ticket_id: int,
+    actor: str,
+) -> dict:
+    """正式清空出库：扣尽桶内余量并原子释冷位；须绑合格正式证。"""
+    drum = store.fetchone(conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,))
+    if not drum:
+        raise LookupError("蜜桶不存在")
+    kg_out = float(drum["residual_kg"])
+    if kg_out <= 1e-9:
+        raise PolicyError("桶内已无余量，无需清空")
+    _validate_outbound(conn, drum_id=drum_id, ticket_id=ticket_id, kg_out=kg_out)
+
+    lock_name = CLEAR_LOCK.format(drum_id)
+    token = claim(conn, lock_name, actor)
+    try:
+        # 取得令牌后重读余量与定级证：消除抢占前读的 TOCTOU 窗口，
+        # 并发败方看到已清空的桶即在此同败。
+        drum = store.fetchone(conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,))
+        if not drum:
+            raise LookupError("蜜桶不存在")
+        kg_out = float(drum["residual_kg"])
+        if kg_out <= 1e-9:
+            raise PolicyError("桶内已无余量，无需清空")
+        _validate_outbound(conn, drum_id=drum_id, ticket_id=ticket_id, kg_out=kg_out)
+        return _execute_cut(
+            conn,
+            cut_code=cut_code,
+            drum_id=drum_id,
+            ticket_id=ticket_id,
+            kg_out=kg_out,
+            actor=actor,
+        )
+    finally:
+        release_clear_token(conn, lock_name, actor, token)
+
+
+# ---------- 对账 ----------
+def reconcile(conn) -> dict:
+    """账实对照：清空与释位同次可见，半清即为红。"""
+    drums = store.fetchall(conn, "SELECT * FROM drum_units ORDER BY id")
+    placements = store.fetchall(conn, "SELECT * FROM cold_placements ORDER BY id")
+    reasons: list[str] = []
+    half_clear = 0
+    for d in drums:
+        active = [
+            p
+            for p in placements
+            if p["drum_id"] == d["id"] and not p.get("released_at")
+        ]
+        cleared = float(d["residual_kg"]) <= 1e-9
+        if cleared and active:
+            half_clear += 1
+            reasons.append(
+                f"{d['drum_code']} 已清空但冷位 {active[0]['slot_code']} 仍占（半清）"
+            )
+        if cleared and d.get("cold_slot"):
+            reasons.append(f"{d['drum_code']} 已清空但 cold_slot={d['cold_slot']} 未释放")
+        if not cleared and not active and d.get("cold_slot"):
+            reasons.append(f"{d['drum_code']} 仍有余量但冷位 {d['cold_slot']} 无占位记录")
+    return {
+        "ok": not reasons,
+        "half_clear": half_clear,
+        "reasons": reasons,
+        "slotted_drums": sum(1 for d in drums if d.get("cold_slot")),
+        "active_placements": sum(1 for p in placements if not p.get("released_at")),
+        "released_placements": sum(1 for p in placements if p.get("released_at")),
+    }
 
 
 def cold_board(conn) -> dict:
@@ -117,4 +282,5 @@ def cold_board(conn) -> dict:
         "cut_count": len(cuts),
         "slotted_drums": slotted,
         "residual_kg_total": round(sum(float(d["residual_kg"]) for d in drums), 2),
+        "reconcile": reconcile(conn),
     }

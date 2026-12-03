@@ -131,7 +131,9 @@ CREATE TABLE IF NOT EXISTS cold_placements (
   slot_code TEXT NOT NULL,
   fill_id INTEGER,
   placed_at TEXT NOT NULL,
-  operator TEXT DEFAULT ''
+  operator TEXT DEFAULT '',
+  released_at TEXT DEFAULT '',
+  release_token TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS outbound_cuts (
@@ -140,6 +142,7 @@ CREATE TABLE IF NOT EXISTS outbound_cuts (
   drum_id INTEGER NOT NULL REFERENCES drum_units(id),
   ticket_id INTEGER NOT NULL REFERENCES grade_tickets(id),
   kg_out REAL NOT NULL,
+  cleared INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   operator TEXT DEFAULT ''
 );
@@ -148,7 +151,8 @@ CREATE TABLE IF NOT EXISTS mutex_holders (
   lock_name TEXT PRIMARY KEY,
   holder TEXT NOT NULL,
   generation INTEGER NOT NULL,
-  expires_at TEXT NOT NULL
+  expires_at TEXT NOT NULL,
+  token TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS mutex_traces (
@@ -219,7 +223,23 @@ def write_journal(
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    _migrate(conn)
     conn.commit()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """为已存在旧库补齐清空释位列（幂等）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(cold_placements)")}
+    if "released_at" not in cols:
+        conn.execute("ALTER TABLE cold_placements ADD COLUMN released_at TEXT DEFAULT ''")
+    if "release_token" not in cols:
+        conn.execute("ALTER TABLE cold_placements ADD COLUMN release_token TEXT DEFAULT ''")
+    cut_cols = {r["name"] for r in conn.execute("PRAGMA table_info(outbound_cuts)")}
+    if "cleared" not in cut_cols:
+        conn.execute("ALTER TABLE outbound_cuts ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0")
+    mtx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mutex_holders)")}
+    if "token" not in mtx_cols:
+        conn.execute("ALTER TABLE mutex_holders ADD COLUMN token TEXT DEFAULT ''")
 
 
 def load_seed(conn: sqlite3.Connection) -> None:
